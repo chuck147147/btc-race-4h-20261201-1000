@@ -1,105 +1,113 @@
 import { runBars, type Bot } from './vendor/makefun-bars.ts';
 
-// Dip Ladder: add small tranches only on orderly pullbacks, then harvest each
-// tranche independently. The ledger changes only after confirmed next-open fills.
+// Confirmed-fill dip ladder. Indicators use only closed bars; orders fill next minute.
 const P = {
-  emaSpan: 12,
-  trendSpan: 60,
-  entryDiscount: 0,
-  addDiscount: 0,
-  takeProfit: 0.004,
-  stopLoss: 0.003,
-  maxHolding: 41,
-  maxLots: 8,
-  tranche: 102,
-  maxWeightBps: 9000,
-  haltDrawdownBps: 900,
-  guardLookback: 120,
-  guardDrop: 0.005,
-  addBlockDrop: 0.003,
-  cooldown: 40,
+  fast: 12,
+  trend: 60,
+  target: 0.004,
+  stop: 0.003,
+  maxAge: 120,
+  lotCap: 8,
+  lotQuote: 102,
+  weightBps: 9000,
+  drawdownBps: 900,
+  recentBars: 120,
+  recentDrop: 0.0065,
+  addCostDrop: 0.003,
+  stopCooldown: 120,
 };
 
-type Lot = { qty: bigint; price: number; opened: number };
+type Lot = { quantity: bigint; entryPrice: number; openedAt: number };
 
 export function createStrategy(): Bot {
   const lots: Lot[] = [];
-  let ema = 0;
-  let trendEma = 0;
-  const trendHistory: number[] = [];
-  let observations = 0;
-  let lastBuy = 0;
-  let peak = 0n;
-  let halted = false;
-  let cooldownUntil = -1;
-  let pending: { id: string; index: number; all: boolean } | null = null;
   const closes: number[] = [];
+  const trendValues: number[] = [];
+  let fastEma = 0;
+  let trendEma = 0;
+  let seen = 0;
+  let lastEntryPrice = 0;
+  let equityPeak = 0n;
+  let stoppedForRun = false;
+  let resumeAt = -1;
+  let pending: { id: string; lotIndex: number; flatten: boolean } | null = null;
 
   return {
     onBatch(state, batch) {
       for (const fill of batch.fills) {
         if (fill.symbol !== 'CBBTC' || fill.status !== 'filled') continue;
         if (fill.side === 'buy') {
-          lots.push({ qty: BigInt(fill.qty), price: Number(fill.price), opened: batch.seq });
-          lastBuy = Number(fill.price);
+          lots.push({ quantity: BigInt(fill.qty), entryPrice: Number(fill.price), openedAt: batch.seq });
+          lastEntryPrice = Number(fill.price);
         } else if (pending?.id === fill.client_id) {
-          if (pending.all) lots.length = 0;
-          else lots.splice(pending.index, 1);
-          lastBuy = 0;
+          if (pending.flatten) lots.length = 0;
+          else lots.splice(pending.lotIndex, 1);
+          lastEntryPrice = 0;
         }
       }
       pending = null;
-      const bar = batch.bars.find(b => b.symbol === 'CBBTC');
+
+      const bar = batch.bars.find(item => item.symbol === 'CBBTC');
       if (!bar) return [];
       const close = Number(bar.c);
-      if (observations === 0) ema = close;
-      ema += (2 / (P.emaSpan + 1)) * (close - ema);
-      if (observations === 0) trendEma = close;
-      trendEma += (2 / (P.trendSpan + 1)) * (close - trendEma);
-      trendHistory.push(trendEma);
-      if (trendHistory.length > 25) trendHistory.shift();
-      observations++;
+      fastEma = seen === 0 ? close : fastEma + 2 / (P.fast + 1) * (close - fastEma);
+      trendEma = seen === 0 ? close : trendEma + 2 / (P.trend + 1) * (close - trendEma);
+      trendValues.push(trendEma);
+      if (trendValues.length > 25) trendValues.shift();
       closes.push(close);
-      if (closes.length > P.guardLookback) closes.shift();
+      if (closes.length > P.recentBars) closes.shift();
+      seen++;
       if (state.warmingUp) return [];
 
-      if (state.equity > peak) peak = state.equity;
-      if (peak > 0n && state.equity * 10000n <= peak * BigInt(10000 - P.haltDrawdownBps)) halted = true;
-      const held = state.positions.get('CBBTC');
-      if (halted) {
-        if (!held) return [];
-        const id = state.clientId(); pending = { id, index: 0, all: true };
-        return [{ side: 'sell', symbol: 'CBBTC', qty: held.qty, client_id: id, max_slippage_bps: 10000 }];
+      if (state.equity > equityPeak) equityPeak = state.equity;
+      if (equityPeak > 0n && state.equity * 10000n <= equityPeak * BigInt(10000 - P.drawdownBps)) {
+        stoppedForRun = true;
+      }
+      const position = state.positions.get('CBBTC');
+      if (stoppedForRun) {
+        if (!position) return [];
+        const id = state.clientId();
+        pending = { id, lotIndex: 0, flatten: true };
+        return [{ side: 'sell', symbol: 'CBBTC', qty: position.qty, client_id: id, max_slippage_bps: 10000 }];
       }
 
-      const index = lots.findIndex(l => close / l.price - 1 >= P.takeProfit || close / l.price - 1 <= -P.stopLoss || batch.seq - l.opened >= P.maxHolding);
+      const exitIndex = lots.findIndex(lot =>
+        close / lot.entryPrice - 1 >= P.target ||
+        close / lot.entryPrice - 1 <= -P.stop ||
+        batch.seq - lot.openedAt >= P.maxAge,
+      );
       const minimum = BigInt(state.hello.fees.min_notional_quote_units);
-      if (index >= 0 && held) {
-        if (close / lots[index].price - 1 <= -P.stopLoss) cooldownUntil = batch.seq + P.cooldown;
-        let qty = lots[index].qty;
-        const all = state.value('CBBTC', qty) < minimum || qty >= held.qty;
-        if (all) qty = held.qty;
-        const id = state.clientId(); pending = { id, index, all };
-        return [{ side: 'sell', symbol: 'CBBTC', qty, client_id: id, max_slippage_bps: 10000 }];
+      if (exitIndex >= 0 && position) {
+        if (close / lots[exitIndex]!.entryPrice - 1 <= -P.stop) resumeAt = batch.seq + P.stopCooldown;
+        let quantity = lots[exitIndex]!.quantity;
+        const flatten = state.value('CBBTC', quantity) < minimum || quantity >= position.qty;
+        if (flatten) quantity = position.qty;
+        const id = state.clientId();
+        pending = { id, lotIndex: exitIndex, flatten };
+        return [{ side: 'sell', symbol: 'CBBTC', qty: quantity, client_id: id, max_slippage_bps: 10000 }];
       }
 
-      const tranche = BigInt(P.tranche) * 10n ** BigInt(state.hello.capital.quote_scale);
-      const heldValue = state.value('CBBTC', held?.qty ?? 0n);
-      const high = Math.max(...closes);
-      let avgCost = 0;
+      let averageEntry = 0;
       if (lots.length) {
-        let q = 0n, v = 0n;
-        for (const lot of lots) { q += lot.qty; v += lot.qty * BigInt(lot.price); }
-        avgCost = Number(v / q);
+        let quantity = 0n;
+        let cost = 0n;
+        for (const lot of lots) {
+          quantity += lot.quantity;
+          cost += lot.quantity * BigInt(lot.entryPrice);
+        }
+        averageEntry = Number(cost / quantity);
       }
-      if (observations > P.emaSpan && lots.length < P.maxLots && close >= high * (1 - P.guardDrop) &&
-          (lots.length === 0 || close >= avgCost * (1 - P.addBlockDrop)) && batch.seq >= cooldownUntil &&
-          close < ema * (1 - P.entryDiscount) && (lastBuy === 0 || close < lastBuy * (1 - P.addDiscount)) &&
-          close >= trendEma && trendHistory.length >= 13 && trendEma >= trendHistory[trendHistory.length - 7]! &&
-          tranche >= minimum && state.cash >= tranche &&
-          heldValue + tranche <= state.equity * BigInt(Math.min(P.maxWeightBps, state.hello.caps.max_weight_bps)) / 10000n) {
-        return [{ side: 'buy', symbol: 'CBBTC', notional_quote_units: tranche, max_slippage_bps: 50 }];
-      }
+      const recentHigh = Math.max(...closes);
+      const lotQuote = BigInt(P.lotQuote) * 10n ** BigInt(state.hello.capital.quote_scale);
+      const heldValue = state.value('CBBTC', position?.qty ?? 0n);
+      const trendRising = trendValues.length >= 13 && trendEma >= trendValues[trendValues.length - 7]!;
+      const canAdd = seen > P.fast && lots.length < P.lotCap &&
+        close >= recentHigh * (1 - P.recentDrop) &&
+        (lots.length === 0 || close >= averageEntry * (1 - P.addCostDrop)) &&
+        batch.seq >= resumeAt && close < fastEma && close >= trendEma && trendRising &&
+        (lastEntryPrice === 0 || close < lastEntryPrice) && lotQuote >= minimum && state.cash >= lotQuote &&
+        heldValue + lotQuote <= state.equity * BigInt(Math.min(P.weightBps, state.hello.caps.max_weight_bps)) / 10000n;
+      if (canAdd) return [{ side: 'buy', symbol: 'CBBTC', notional_quote_units: lotQuote, max_slippage_bps: 50 }];
       return [];
     },
   };
